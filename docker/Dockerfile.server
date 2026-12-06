@@ -72,6 +72,39 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
+# Intel OpenCL runtime for QSV/VAAPI tone mapping. Jellyfin probes its own
+# environment (which ships OpenCL) and then sends commands containing
+# "-init_hw_device opencl=ocl@va" for HDR content; without an Intel ICD every
+# such transcode fails with "Failed to get number of OpenCL platforms: -1001"
+# (exit 237). Gen8-Gen11 iGPUs (e.g. UHD 630) are only supported by the
+# "legacy1" compute runtime - same versions as Jellyfin's own image.
+# libigdgmm12 comes from Debian (already pulled in by the iHD media driver).
+ARG INTEL_IGC_VERSION=1.0.17537.24
+ARG INTEL_IGC_CORE_SHA256=c1e1ecdfe2064c047c552651cfdcdafc504f2033afafba65654338b880048b67
+ARG INTEL_IGC_OPENCL_SHA256=dd016400f87fa2b6a9fa9fbcca7eb4a2629174a29de679709f9bec5cede88b0e
+ARG INTEL_COMPUTE_RUNTIME_LEGACY_VERSION=24.35.30872.36
+ARG INTEL_OPENCL_ICD_LEGACY_SHA256=bbe71e4f414259e06a10cde72c29a2bd78d41b2bb2f6f8463b1806797fe66e85
+RUN apt-get update && \
+    cd /tmp && \
+    wget -q "https://github.com/intel/intel-graphics-compiler/releases/download/igc-${INTEL_IGC_VERSION}/intel-igc-core_${INTEL_IGC_VERSION}_amd64.deb" \
+            "https://github.com/intel/intel-graphics-compiler/releases/download/igc-${INTEL_IGC_VERSION}/intel-igc-opencl_${INTEL_IGC_VERSION}_amd64.deb" \
+            "https://github.com/intel/compute-runtime/releases/download/${INTEL_COMPUTE_RUNTIME_LEGACY_VERSION}/intel-opencl-icd-legacy1_${INTEL_COMPUTE_RUNTIME_LEGACY_VERSION}_amd64.deb" && \
+    printf '%s  %s\n' \
+        "${INTEL_IGC_CORE_SHA256}" "intel-igc-core_${INTEL_IGC_VERSION}_amd64.deb" \
+        "${INTEL_IGC_OPENCL_SHA256}" "intel-igc-opencl_${INTEL_IGC_VERSION}_amd64.deb" \
+        "${INTEL_OPENCL_ICD_LEGACY_SHA256}" "intel-opencl-icd-legacy1_${INTEL_COMPUTE_RUNTIME_LEGACY_VERSION}_amd64.deb" \
+        | sha256sum -c - && \
+    apt-get install --no-install-recommends -y ./intel-*.deb && \
+    rm -f /tmp/intel-*.deb && \
+    # IGC installs to /usr/local/lib without refreshing the linker cache;
+    # without this the runtime cannot dlopen libigc/libigdfcl and aborts
+    # when compiling its built-in kernels (built_ins.cpp:43, SIGABRT).
+    ldconfig && \
+    ldconfig -p | grep -q libigdfcl.so.1 && \
+    test -s /etc/OpenCL/vendors/intel_legacy1.icd && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
 # The worker's Python dependencies, built in the first stage
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
@@ -103,7 +136,7 @@ LABEL org.opencontainers.image.licenses=GPL-3.0
 
 # Used by docker / docker compose; kubernetes uses its own probes
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"
+    CMD python3 -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('HTTP_PORT', '8080'), timeout=4)"
 
 # Run the binary
 CMD ["/app/grpc-ffmpeg.py"]
