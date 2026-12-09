@@ -3,7 +3,7 @@ steps:
     image: harbor.crystalnet.org/dockerhub-proxy/library/rust:1.100
     environment:
       # renovate: datasource=github-releases depName=protocolbuffers/protobuf extractVersion=^v(?<version>.*)$
-      PROTOC_VERSION: "36.2"
+      PROTOC_VERSION: "37.0"
       CARGO_BUILD_JOBS: "8"
       # CI never reuses incremental data; writing it only adds file cache that
       # counts against the memory limit
