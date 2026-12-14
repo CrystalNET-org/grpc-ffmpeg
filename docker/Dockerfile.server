@@ -1,7 +1,7 @@
 # renovate: datasource=github-releases depName=jellyfin/jellyfin-ffmpeg versioning=loose extractVersion=^v(?<version>.*)$
-ARG JELLYFIN_FFMPEG_VERSION=8.1.3-1
+ARG JELLYFIN_FFMPEG_VERSION=8.1.3-2
 # Checksum of that version's .deb, updated with it by scripts/update-ffmpeg-checksum.sh
-ARG JELLYFIN_FFMPEG_SHA256=fbef9f81a53e175194e3f67832618a86111f7bd37197df21a5d748c34289f9c0
+ARG JELLYFIN_FFMPEG_SHA256=82bd7422530740af738891c54b548eadf9bb572ff875976eddbe231e6f02482b
 
 FROM debian:trixie-slim AS builder
 
