@@ -34,6 +34,8 @@ steps:
       GITHUB_TOKEN:
         from_secret: GITHUB_TOKEN
     commands:
+      # The workspace belongs to a different user than this step
+      - git config --global --add safe.directory "$${CI_WORKSPACE}"
       - git fetch --tags --force origin
       - TAG=$(sh scripts/next-release-tag.sh)
       - if [ -z "$TAG" ]; then echo "Nothing shipped changed since the last release, nothing to tag"; exit 0; fi
