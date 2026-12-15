@@ -495,15 +495,25 @@ class FFmpegService(ffmpeg_pb2_grpc.FFmpegServiceServicer):
                 pump.cancel()
             if stdin_forwarder is not None:
                 stdin_forwarder.cancel()
+
+            def release(_=None):
+                if is_ffmpeg:
+                    ffmpeg_process_gauge.dec()
+                gpu_assigner.release(gpu)
+                if holds_slot:
+                    ffmpeg_slots.release()
+
             if process is not None and process.returncode is None:
                 # Shield the cleanup so a repeated cancellation cannot leave
-                # an orphaned ffmpeg process behind.
-                await asyncio.shield(stop_process_detached(process))
-            if is_ffmpeg:
-                ffmpeg_process_gauge.dec()
-            gpu_assigner.release(gpu)
-            if holds_slot:
-                ffmpeg_slots.release()
+                # an orphaned ffmpeg process behind. The slot and the GPU are
+                # freed when the process is gone, also if a second cancellation
+                # ends this await early: otherwise they would leak, and once
+                # all slots leaked every further command would queue forever.
+                cleanup = stop_process_detached(process)
+                cleanup.add_done_callback(release)
+                await asyncio.shield(cleanup)
+            else:
+                release()
 
 
 class HealthChecker:

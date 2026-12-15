@@ -121,6 +121,29 @@ class RunTest(unittest.TestCase):
             self.run_command(["ffmpeg", "-i", "a.mkv", "o.ts"])
             acquire.assert_called_once()
 
+    def test_a_second_cancel_still_frees_the_slot(self):
+        # An ffmpeg stuck on a network drive ignores SIGTERM; while the worker
+        # waits to kill it, gRPC may cancel the call again
+        executable(self.prefix.name, "ffmpeg", "trap '' TERM; exec sleep 30")
+
+        async def scenario():
+            slots = asyncio.Semaphore(1)
+            with mock.patch.object(worker, "ffmpeg_slots", slots), \
+                    mock.patch.object(worker, "PROCESS_TERM_TIMEOUT", 0.5):
+                context = FakeContext()
+                request = worker.ffmpeg_pb2.CommandRequest(args=["ffmpeg", "-i", "a.mkv", "o.ts"])
+                task = asyncio.create_task(worker.FFmpegService().run(request, context, None))
+                while not context.responses:
+                    await asyncio.sleep(0.02)
+                task.cancel()
+                await asyncio.sleep(0.1)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                await asyncio.wait_for(slots.acquire(), 5)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
