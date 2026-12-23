@@ -17,8 +17,11 @@ services:
     devices:
       - /dev/dri:/dev/dri
     environment:
-      # Required: without it, anyone who can reach the port can run ffmpeg
-      VALID_TOKEN: change-me
+      # Required: the token clients must send. Whoever has it can run commands,
+      # and with them code, as this worker's user. Take it from your shell or
+      # from an .env file next to this one, e.g.:
+      #   echo "VALID_TOKEN=$(openssl rand -hex 32)" > .env
+      VALID_TOKEN: ${VALID_TOKEN:?set VALID_TOKEN to a long random value}
       MAX_FFMPEG_WORKERS: "4"
       # TLS:
       # USE_SSL: "true"
@@ -26,10 +29,20 @@ services:
       # SSL_KEY_PATH: /certs/server.key
     volumes:
       # The same paths as in Jellyfin: media, transcode (cache) and temp directories
-      - /srv/media:/media
+      - /srv/media:/media:ro
       - /srv/jellyfin/cache:/cache
       - /srv/jellyfin/tmp:/tmp/jellyfin
       # - ./certs:/certs:ro
+    # The worker writes nothing but its output: no changes to the image, no
+    # capabilities, and nothing in /tmp can be executed. If you can, mount the
+    # volumes above "noexec" on the host as well.
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     # NVIDIA instead of /dev/dri (needs the NVIDIA container toolkit):
     # deploy:

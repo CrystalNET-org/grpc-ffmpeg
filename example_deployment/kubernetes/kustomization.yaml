@@ -6,3 +6,4 @@ namespace: jellyfin
 resources:
   - DaemonSet.yaml
   - service.yaml
+  - NetworkPolicy.yaml
