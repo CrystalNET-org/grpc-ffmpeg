@@ -28,7 +28,7 @@ steps:
       # with the hashes of its files (zig and cargo-zigbuild, for Windows:
       # requirements-zigbuild.txt)
       - apt-get update && apt-get install -y protobuf-compiler clang llvm python3-pip
-      - pip3 install --break-system-packages --require-hashes --only-binary=:all: -r requirements-zigbuild.txt
+      - "pip3 install --break-system-packages --require-hashes --only-binary=:all: -r requirements-zigbuild.txt"
 
       # Both binaries are fully static (musl); see src/client/rust/.cargo/config.toml
       - rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
