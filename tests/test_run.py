@@ -8,6 +8,7 @@ import asyncio
 import os
 import signal
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -84,6 +85,21 @@ class RunTest(RunTestCase):
         self.assertIn(b"driver", context.output("stderr"))
         context = self.run_command(["ffmpeg", "-init_hw_device", "vaapi=va:,driver=iHD", "-version"])
         self.assertEqual((context.exit_code, context.output("stdout")), (0, b"ran\n"))
+        # The same under the other spellings ffmpeg accepts
+        for arguments in (
+            ["-init_hw_device", "vaapi=va:/dev/dri/renderD128,DRIVER=../../x"],
+            ["-init_hw_device:0", device],
+            ["-/init_hw_device", "/tmp/device.txt"],
+        ):
+            context = self.run_command(["ffmpeg", *arguments, "-i", "a.mkv", "o.ts"])
+            self.assertEqual((context.exit_code, context.output("stdout")), (1, b""), arguments)
+
+    def test_a_refused_command_does_not_put_credentials_into_the_log(self):
+        self.script("ffmpeg", "echo ran")
+        with self.assertLogs(worker.logger, "WARNING") as logs:
+            self.run_command(["ffmpeg", "-i", "rtsp://admin:hunter2@cam/1", "a\x00b"])
+        self.assertNotIn("hunter2", "".join(logs.output))
+        self.assertIn("rtsp://***@cam/1", "".join(logs.output))
 
     def test_exact_bytes_of_arguments_reach_the_binary(self):
         self.script("ffprobe", 'printf "%s" "$1"')
@@ -101,6 +117,32 @@ class RunTest(RunTestCase):
         for missing in (os.fsencode(directory), b"relative/path", b"C:\\Users\\jellyfin", b""):
             context = self.run_command(["ffprobe"], cwd=missing)
             self.assertEqual(context.output("stdout"), here, missing)
+
+    @unittest.skipIf(os.geteuid() == 0, "root may enter every directory")
+    def test_a_directory_the_worker_may_not_enter_is_not_used(self):
+        # /root exists in the image, and the worker's user may not enter it: a
+        # command started from a root shell there must run all the same
+        self.script("ffprobe", "pwd")
+        with tempfile.TemporaryDirectory() as directory:
+            os.chmod(directory, 0o000)
+            try:
+                context = self.run_command(["ffprobe"], cwd=os.fsencode(directory))
+            finally:
+                os.chmod(directory, 0o700)
+        self.assertEqual(context.exit_code, 0)
+        self.assertEqual(context.output("stdout"), os.fsencode(os.getcwd()) + b"\n")
+
+    def test_a_directory_that_cannot_be_used_after_all_is_not_used(self):
+        # It passed the check and the process still cannot start in it
+        self.script("ffprobe", "pwd")
+
+        async def gone(raw):
+            return "/it/was/here/a/moment/ago"
+
+        with mock.patch.object(worker, "usable_cwd", gone), self.assertNoLogs(worker.logger, "ERROR"):
+            context = self.run_command(["ffprobe"], cwd=b"/it/was/here/a/moment/ago")
+        self.assertEqual(context.exit_code, 0)
+        self.assertEqual(context.output("stdout"), os.fsencode(os.getcwd()) + b"\n")
 
     def test_commands_do_not_see_the_token(self):
         self.script("ffprobe", 'echo "token=[$VALID_TOKEN] other=[$OTHER_SETTING]"')
@@ -302,6 +344,70 @@ class StopTest(RunTestCase):
                 await asyncio.wait_for(slots.acquire(), 5)
 
         asyncio.run(scenario())
+
+
+class PathCheckTest(unittest.TestCase):
+    """Looking at paths that clients name must not hold up the worker."""
+
+    def test_answers_with_what_the_check_says(self):
+        async def scenario():
+            self.assertTrue(await worker.check_path(os.path.isdir, tempfile.gettempdir()))
+            self.assertFalse(await worker.check_path(os.path.isdir, "/no/such/directory"))
+            with self.assertRaises(ValueError):
+                await worker.check_path(int, "not a number")
+            self.assertEqual(worker._path_checks, 0)
+
+        asyncio.run(scenario())
+
+    def test_a_check_that_hangs_is_left_behind(self):
+        async def scenario():
+            release = threading.Event()
+            with mock.patch.object(worker, "PATH_CHECK_TIMEOUT", 0.1), \
+                    mock.patch.object(worker, "MAX_PATH_CHECKS", 2), \
+                    self.assertLogs(worker.logger, "WARNING"):
+                started = time.monotonic()
+                # Like a stat() on a mount that has stopped answering
+                self.assertIsNone(await worker.check_path(release.wait))
+                self.assertIsNone(await worker.check_path(release.wait))
+                self.assertLess(time.monotonic() - started, 2)
+                # Two hang: further checks are not even tried, and cost nothing
+                started = time.monotonic()
+                self.assertIsNone(await worker.check_path(os.path.isdir, tempfile.gettempdir()))
+                self.assertLess(time.monotonic() - started, 0.05)
+                self.assertEqual(worker._path_checks, 2)
+                # The mount is back
+                release.set()
+                await wait_until(lambda: worker._path_checks == 0)
+                self.assertTrue(await worker.check_path(os.path.isdir, tempfile.gettempdir()))
+
+        asyncio.run(scenario())
+
+    def test_the_working_directory_is_given_up_when_it_cannot_be_checked(self):
+        async def scenario():
+            with mock.patch.object(worker, "MAX_PATH_CHECKS", 0):
+                self.assertIsNone(await worker.usable_cwd(os.fsencode(tempfile.gettempdir())))
+                # Nothing needs to be asked about the root directory
+                self.assertEqual(await worker.usable_cwd(b"/"), "/")
+            self.assertEqual(await worker.usable_cwd(os.fsencode(tempfile.gettempdir())), tempfile.gettempdir())
+
+        asyncio.run(scenario())
+
+    def test_a_legacy_command_is_read_without_the_file_system_then(self):
+        self.addCleanup(worker.binary_path.cache_clear)
+        with tempfile.TemporaryDirectory() as prefix, mock.patch.object(worker, "BINARY_PATH_PREFIX", prefix):
+            worker.binary_path.cache_clear()
+            executable(prefix, "ffmpeg", 'for a in "$@"; do printf "[%s]" "$a"; done')
+            existing = os.path.join(prefix, "ffmpeg")  # a file that exists
+
+            def run(command):
+                context = FakeContext()
+                asyncio.run(worker.FFmpegService().run(pb.CommandRequest(command=command), context, None))
+                return context.output("stdout").decode()
+
+            self.assertEqual(run(f"ffmpeg -i {existing} out.mp4"), f"[-i][{existing}][out.mp4]")
+            with mock.patch.object(worker, "MAX_PATH_CHECKS", 0):
+                # As before there was a look at the file system
+                self.assertEqual(run(f"ffmpeg -i {existing} out.mp4"), f"[-i][{existing} out.mp4]")
 
 
 class QueueTest(unittest.TestCase):

@@ -330,6 +330,24 @@ jellyfin-ffmpeg 8.1.3-1. Each tag publishes the worker image and the client bina
 `SHA256SUMS` file to check them against. New jellyfin-ffmpeg versions, and changes to the
 worker, the client or the protocol, are released automatically.
 
+### Upgrading from 8.1.3-8.4 or earlier
+
+- **The worker needs `VALID_TOKEN`.** Without one it no longer starts, unless
+  `ALLOW_UNAUTHENTICATED=true` says that this is meant.
+- **The worker image no longer runs as root by default**, but as user and group 1000. This
+  changes nothing if you start it with `--user`, `user:` or `runAsUser`, as the examples do.
+  A worker started without them ran as root until now, and as user 1000 it may be unable to
+  open the GPU device or to write into Jellyfin's transcode and temp directories: transcodes
+  then fail with "Permission denied" although `/health` is fine, because the health check
+  converts in software into a directory of its own. Give the worker the user Jellyfin runs as
+  and the group of the GPU device (`--group-add`). The worker's log says at startup who it
+  runs as, and warns if it may not open the GPU device. If Jellyfin itself runs as root, as
+  the official image does unless told otherwise, `--user 0:0` keeps things as they were; an
+  unprivileged user for both is the better setup.
+- **The client sends no token unless `AUTH_TOKEN` is set.** It used to send a built-in one.
+- **`ffprobe`, `mediainfo` and `ffmpeg -nostdin` no longer get the caller's stdin**, which
+  they do not read.
+
 ## Contributing
 
 Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for

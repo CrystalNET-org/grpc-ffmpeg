@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from functools import lru_cache
 
 import grpc
@@ -211,11 +212,23 @@ def binary_path(binary):
     return path
 
 
-# Options that give ffmpeg something to work on: an input file, or a filter
-# graph, which can bring its own sources ("-filter_complex testsrc=...")
-_WORK_OPTIONS = frozenset(
-    ("-i", "-filter_complex", "-lavfi", "-filter_complex_script", "-/filter_complex", "-/lavfi")
-)
+def option_name(token):
+    """The name of an ffmpeg option the way ffmpeg itself reads it, and whether
+    its value is to be loaded from a file. ffmpeg accepts "-name",
+    "-name:specifier" and "-/name file": "-init_hw_device",
+    "-init_hw_device:0" and "-/init_hw_device" all name init_hw_device."""
+    if len(token) < 2 or not token.startswith("-"):
+        return None, False
+    name = token[1:]
+    from_file = name.startswith("/")
+    if from_file:
+        name = name[1:]
+    return name.partition(":")[0], from_file
+
+
+# Options that give ffmpeg something to work on besides "-i": a filter graph,
+# which can bring its own sources ("-filter_complex testsrc=...")
+_FILTER_GRAPH_OPTIONS = frozenset(("filter_complex", "lavfi", "filter_complex_script"))
 
 
 def needs_slot(binary, tokens):
@@ -223,36 +236,46 @@ def needs_slot(binary, tokens):
     filter graph. Queries like -version or -hwaccels finish right away, and
     making them wait behind running transcodes would e.g. delay Jellyfin's
     startup checks."""
-    return binary == "ffmpeg" and not _WORK_OPTIONS.isdisjoint(tokens)
+    return binary == "ffmpeg" and any(
+        token == "-i" or option_name(token)[0] in _FILTER_GRAPH_OPTIONS for token in tokens
+    )
 
 
 # Options whose value describes a hardware device, with its options after the
 # first comma: "vaapi=va:/dev/dri/renderD128,driver=iHD"
-_HW_DEVICE_OPTIONS = frozenset(("-init_hw_device", "-vaapi_device", "-qsv_device"))
+_HW_DEVICE_OPTIONS = frozenset(("init_hw_device", "vaapi_device", "qsv_device"))
 _PLAIN_DRIVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def unsafe_hw_driver(tokens):
-    """The hardware device argument that names a driver which is not a plain
-    name, if there is one.
+    """Why a hardware device argument of the command is refused, if one is:
+    it names a driver that is not a plain name, or it cannot be checked for
+    one.
 
     libva loads "<driver directory>/<driver>_drv_video.so", so a driver called
     "../../tmp/x" makes ffmpeg load a library from wherever its caller can
-    write. This closes that one path. It does not make it safe to accept
-    commands from someone who should not run code here: see SECURITY.md."""
+    write. The arguments are read the way ffmpeg reads them: an option name
+    may carry a specifier, the key is found whatever its case, and a value
+    that ffmpeg would load from a file is refused, as the file can change
+    after it was looked at. This closes that one path. It does not make it
+    safe to accept commands from someone who should not run code here: see
+    SECURITY.md."""
     for option, value in zip(tokens, tokens[1:]):
-        if option not in _HW_DEVICE_OPTIONS:
+        name, from_file = option_name(option)
+        if name not in _HW_DEVICE_OPTIONS:
             continue
+        if from_file:
+            return "a hardware device cannot be read from a file"
         _, has_options, options = value.partition(",")
         if not has_options:
             continue
         # ffmpeg unquotes and unescapes these ("dri\ver=..."); no device needs that
         if "\\" in options or "'" in options:
-            return value
+            return "the options of a hardware device must not be quoted or escaped"
         for item in options.split(","):
             key, _, driver = item.partition("=")
-            if key.strip() == "driver" and not _PLAIN_DRIVER_NAME.fullmatch(driver.strip()):
-                return value
+            if key.strip().lower() == "driver" and not _PLAIN_DRIVER_NAME.fullmatch(driver.strip()):
+                return "the driver of a hardware device must be a plain name"
     return None
 
 
@@ -261,15 +284,29 @@ _URL_CREDENTIALS = re.compile(r"(?<=://)[^/@\s'\"]+(?=@)")
 MAX_LOGGED_COMMAND = 8192
 
 
-def loggable(tokens):
-    """A command line for the log: credentials in URLs masked, control
-    characters escaped so that an argument cannot forge log lines, and cut to
-    a sane length."""
-    text = _URL_CREDENTIALS.sub("***", shlex.join(tokens))
+def loggable_text(text):
+    """Text that came from a client, for the log: credentials in URLs masked,
+    control characters escaped so that it cannot forge log lines, and cut to a
+    sane length."""
+    text = _URL_CREDENTIALS.sub("***", text)
     text = _CONTROL_CHARACTERS.sub(lambda match: f"\\x{ord(match.group()):02x}", text)
     if len(text) > MAX_LOGGED_COMMAND:
         text = f"{text[:MAX_LOGGED_COMMAND]}… ({len(text)} characters)"
     return text
+
+
+def loggable(tokens):
+    """A command line for the log."""
+    return loggable_text(shlex.join(tokens))
+
+
+def loggable_request(request):
+    """The command of a request that could not be made sense of, for the log."""
+    if request.raw_args:
+        return loggable([os.fsdecode(arg) for arg in request.raw_args])
+    if request.args:
+        return loggable(list(request.args))
+    return loggable_text(request.command)
 
 
 def child_environment(gpu=None):
@@ -280,29 +317,96 @@ def child_environment(gpu=None):
     return env
 
 
+# Paths that clients name (their working directory, the inputs of a legacy
+# command string) can be on a network mount, and a mount that has stopped
+# answering blocks whoever asks about it. Checks of such paths get this many
+# seconds, and at most this many of them are under way at a time.
+PATH_CHECK_TIMEOUT = 5
+MAX_PATH_CHECKS = 8
+_path_checks = 0
+
+
+async def check_path(function, *args):
+    """function(*args), which looks at a path a client named: its result, or
+    None if there is no answer in time.
+
+    The check runs in a thread of its own, which is left behind if it hangs:
+    not on the event loop, where it would stop every call, and not in
+    asyncio's pool of threads, which is small and which the health check needs
+    too. While MAX_PATH_CHECKS of them hang, no further ones are started, so a
+    dead mount costs the calls that follow nothing."""
+    global _path_checks
+    if _path_checks >= MAX_PATH_CHECKS:
+        return None
+    loop = asyncio.get_running_loop()
+    answer = loop.create_future()
+    # An error that arrives after nobody waits for it any more is not "never retrieved"
+    answer.add_done_callback(lambda done: done.cancelled() or done.exception())
+
+    def deliver(result, error):
+        global _path_checks
+        _path_checks -= 1
+        if answer.done():
+            return
+        if error is not None:
+            answer.set_exception(error)
+        else:
+            answer.set_result(result)
+
+    def check():
+        result = error = None
+        try:
+            result = function(*args)
+        except Exception as e:
+            error = e
+        try:
+            loop.call_soon_threadsafe(deliver, result, error)
+        except RuntimeError:
+            pass  # the event loop is closed: the worker is shutting down
+
+    try:
+        threading.Thread(target=check, name="path-check", daemon=True).start()
+    except RuntimeError:
+        return None  # no more threads to be had
+    _path_checks += 1
+    try:
+        return await asyncio.wait_for(asyncio.shield(answer), PATH_CHECK_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"A check of a path named by a client did not finish in {PATH_CHECK_TIMEOUT}s, "
+            "going on without it. Is a network mount hanging?"
+        )
+        return None
+
+
+def _can_enter(path):
+    """Whether path is a directory this process may change into. That it
+    exists is not enough: /root exists in the image, for the worker's user to
+    look at but not to enter."""
+    return os.path.isdir(path) and os.access(path, os.X_OK)
+
+
 async def usable_cwd(raw):
-    """The client's working directory, if it is a directory here as well."""
+    """The client's working directory, if a command can run in it here."""
     if not raw:
         return None
     path = os.fsdecode(raw)
     if "\x00" in path or not os.path.isabs(path):
         return None
-    try:
-        # Not on the event loop: the directory may be on a network mount
-        if await asyncio.wait_for(asyncio.to_thread(os.path.isdir, path), 5):
-            return path
-    except asyncio.TimeoutError:
-        logger.warning(f"Could not check the working directory {path!r} in time, ignoring it")
-    return None
+    if path == "/":
+        return path
+    return path if await check_path(_can_enter, path) else None
 
 
 def uses_cuda(tokens):
     """Whether the command sets up a CUDA device or decodes with CUDA."""
-    return any(
-        (option == "-init_hw_device" and value.startswith("cuda"))
-        or (option == "-hwaccel" and value in ("cuda", "nvdec"))
-        for option, value in zip(tokens, tokens[1:])
-    )
+    for option, value in zip(tokens, tokens[1:]):
+        name, _ = option_name(option)
+        if name == "init_hw_device" and value.startswith("cuda"):
+            return True
+        if name == "hwaccel" and value in ("cuda", "nvdec"):
+            return True
+    return False
 
 
 def detect_cuda_devices(setting):
@@ -367,17 +471,22 @@ def is_authorized(context):
     return False
 
 
-def _is_existing_input(candidate):
-    """Whether a token (sequence) after -i names something ffmpeg can open as
-    it is: a URL, a pipe, or a file that exists."""
-    if candidate == "-" or "://" in candidate or candidate.startswith("pipe:"):
-        return True
-    return os.path.exists(candidate.removeprefix("file:"))
+def _is_existing_file(path):
+    """Whether a token (sequence) after -i names a file ffmpeg could read. A
+    directory is none: with "/media/Alien" and "/media/Alien 3" side by side,
+    the first word of a path in the second is an existing directory."""
+    path = path.removeprefix("file:")
+    return os.path.exists(path) and not os.path.isdir(path)
 
 
-def rejoin_split_input_paths(tokens, is_input=_is_existing_input):
+def _is_complete_input(token):
+    """Inputs that are one token whatever follows: a URL, a pipe."""
+    return token == "-" or "://" in token or token.startswith("pipe:")
+
+
+def rejoin_split_input_paths(tokens, is_file=_is_existing_file):
     """Heuristic for legacy clients that sent unquoted paths: rejoin the tokens
-    following -i. The input is the shortest run of them that names an existing
+    following -i. The input is the longest run of them that names an existing
     file, so that "-i in.mkv out.mp4" keeps its output; if none does,
     everything up to the next flag."""
     new_tokens = []
@@ -394,17 +503,22 @@ def rejoin_split_input_paths(tokens, is_input=_is_existing_input):
         if end == i:
             continue
         take = end
-        for stop in range(i + 1, end):
-            if is_input(" ".join(tokens[i:stop])):
-                take = stop
-                break
+        if _is_complete_input(tokens[i]):
+            take = i + 1
+        else:
+            for stop in range(end, i, -1):
+                if is_file(" ".join(tokens[i:stop])):
+                    take = stop
+                    break
         new_tokens.append(" ".join(tokens[i:take]))
         i = take
     return new_tokens
 
 
-def parse_request(request):
-    """Return the argv for a request. Raises ValueError on malformed input."""
+def parse_request(request, is_file=_is_existing_file):
+    """Return the argv for a request. Raises ValueError on malformed input.
+    is_file is what the heuristic for legacy command strings asks whether a
+    path exists."""
     if request.raw_args:
         # The exact bytes, for arguments that are not valid UTF-8
         tokens = [os.fsdecode(arg) for arg in request.raw_args]
@@ -412,7 +526,7 @@ def parse_request(request):
         tokens = list(request.args)
     else:
         # Legacy clients only send a single command string
-        tokens = rejoin_split_input_paths(shlex.split(request.command))
+        tokens = rejoin_split_input_paths(shlex.split(request.command), is_file)
     if any("\x00" in token for token in tokens):
         raise ValueError("an argument contains a NUL byte")
     return tokens
@@ -613,10 +727,13 @@ class FFmpegService(ffmpeg_pb2_grpc.FFmpegServiceServicer):
             if request.raw_args or request.args:
                 tokens = parse_request(request)
             else:
-                # The heuristic for legacy command strings looks at the file system
-                tokens = await asyncio.to_thread(parse_request, request)
+                # The heuristic for legacy command strings looks at the file
+                # system. Without an answer from it: the plain heuristic.
+                tokens = await check_path(parse_request, request)
+                if tokens is None:
+                    tokens = parse_request(request, is_file=lambda path: False)
         except ValueError as e:
-            logger.warning(f"Rejecting malformed command {request.command!r}: {e}")
+            logger.warning(f"Rejecting malformed command {loggable_request(request)}: {e}")
             await self.reject(context, f"Malformed command: {e}")
             return
 
@@ -625,12 +742,10 @@ class FFmpegService(ffmpeg_pb2_grpc.FFmpegServiceServicer):
             logger.warning(f"Rejecting disallowed command: {loggable(tokens)}")
             await self.reject(context, "Command not allowed")
             return
-        if unsafe_hw_driver(tokens) is not None:
-            logger.warning(f"Rejecting a hardware device whose driver is a path: {loggable(tokens)}")
-            await self.reject(
-                context,
-                "Command not allowed: the driver of a hardware device must be a plain name",
-            )
+        refused = unsafe_hw_driver(tokens)
+        if refused is not None:
+            logger.warning(f"Rejecting a command ({refused}): {loggable(tokens)}")
+            await self.reject(context, f"Command not allowed: {refused}")
             return
 
         binary = tokens[0]
@@ -651,20 +766,37 @@ class FFmpegService(ffmpeg_pb2_grpc.FFmpegServiceServicer):
         stdin_forwarder = None
         call = asyncio.current_task()
         _active_calls.add(call)
+
+        def start(directory):
+            return asyncio.create_subprocess_exec(
+                *tokens,
+                stdin=(
+                    asyncio.subprocess.DEVNULL
+                    if stdin_messages is None
+                    else asyncio.subprocess.PIPE
+                ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=child_environment(gpu),
+                cwd=directory,
+            )
+
         try:
             try:
-                process = await asyncio.create_subprocess_exec(
-                    *tokens,
-                    stdin=(
-                        asyncio.subprocess.DEVNULL
-                        if stdin_messages is None
-                        else asyncio.subprocess.PIPE
-                    ),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=child_environment(gpu),
-                    cwd=cwd,
-                )
+                try:
+                    process = await start(cwd)
+                except OSError as e:
+                    # The client's directory looked usable and is not (it is
+                    # gone again, or entering it takes more than the permission
+                    # bits say). Then as for a directory that is not here at
+                    # all: the worker's own.
+                    if cwd is None or e.filename != cwd:
+                        raise
+                    logger.info(
+                        f"Cannot run in {loggable_text(cwd)} ({e.strerror}), "
+                        "using the worker's own directory"
+                    )
+                    process = await start(None)
                 if gpu is not None:
                     logger.info(f"{binary} (pid {process.pid}) runs on GPU {gpu}")
             except OSError as e:
@@ -919,6 +1051,44 @@ async def start_http_server():
     return runner
 
 
+def unusable_render_nodes(directory="/dev/dri"):
+    """The GPU render nodes that were handed to the worker and that it may not
+    open."""
+    try:
+        names = sorted(name for name in os.listdir(directory) if name.startswith("renderD"))
+    except OSError:
+        return []
+    nodes = [os.path.join(directory, name) for name in names]
+    return [node for node in nodes if not os.access(node, os.R_OK | os.W_OK)]
+
+
+def log_identity():
+    """Says who the worker runs as, and what that user cannot do that the
+    worker is probably meant to. /health does not show the latter: the health
+    check converts in software, into a directory of its own."""
+    if not hasattr(os, "geteuid"):
+        return
+    user, group = os.geteuid(), os.getegid()
+    others = sorted(set(os.getgroups()) - {group})
+    logger.info(
+        f"Running as user {user}, group {group}"
+        + (f", further groups {', '.join(map(str, others))}" if others else "")
+    )
+    if user == 0:
+        logger.warning(
+            "Running as root: so do the commands clients send. Run the worker as an "
+            "unprivileged user (see the README)."
+        )
+        return
+    locked = unusable_render_nodes()
+    if locked:
+        logger.warning(
+            f"User {user} may not open {', '.join(locked)}: VAAPI and QSV commands that use it "
+            "will fail. Give the worker the group that owns the device (--group-add, "
+            "supplementalGroups) or the user it is meant to run as (--user, runAsUser)."
+        )
+
+
 def startup_errors():
     """Why the worker must not start as it is configured, if it must not."""
     errors = list(config_errors)
@@ -938,11 +1108,7 @@ def startup_errors():
 
 async def main():
     global gpu_assigner
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        logger.warning(
-            "Running as root: so do the commands clients send. Run the worker as an "
-            "unprivileged user (see the README)."
-        )
+    log_identity()
     gpu_assigner = GpuAssigner(detect_cuda_devices(CUDA_DEVICES))
     if gpu_assigner.devices:
         logger.info(f"Spreading CUDA commands over GPUs {', '.join(gpu_assigner.devices)}")

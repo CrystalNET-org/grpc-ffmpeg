@@ -45,6 +45,7 @@ class NeedsSlotTest(unittest.TestCase):
         self.assertTrue(worker.needs_slot("ffmpeg", tokens))
         self.assertTrue(worker.needs_slot("ffmpeg", ["ffmpeg", "-lavfi", "movie=a.mkv", "o.mkv"]))
         self.assertTrue(worker.needs_slot("ffmpeg", ["ffmpeg", "-/filter_complex", "g.txt", "o.mkv"]))
+        self.assertTrue(worker.needs_slot("ffmpeg", ["ffmpeg", "-filter_complex:0", "testsrc2", "o.mkv"]))
 
     def test_queries_and_other_binaries(self):
         self.assertFalse(worker.needs_slot("ffmpeg", "ffmpeg -version".split()))
@@ -52,6 +53,21 @@ class NeedsSlotTest(unittest.TestCase):
         self.assertFalse(worker.needs_slot("ffmpeg", "ffmpeg -hide_banner -filters".split()))
         self.assertFalse(worker.needs_slot("ffmpeg", "ffmpeg -h filter=scale_cuda".split()))
         self.assertFalse(worker.needs_slot("ffprobe", "ffprobe -i a.mkv".split()))
+        # A value is not an option
+        self.assertFalse(worker.needs_slot("ffmpeg", ["ffmpeg", "-f", "lavfi", "-version"]))
+
+
+class OptionNameTest(unittest.TestCase):
+    def test_reads_option_names_like_ffmpeg(self):
+        self.assertEqual(worker.option_name("-init_hw_device"), ("init_hw_device", False))
+        self.assertEqual(worker.option_name("-init_hw_device:0"), ("init_hw_device", False))
+        self.assertEqual(worker.option_name("-c:v:0"), ("c", False))
+        self.assertEqual(worker.option_name("-/filter_complex"), ("filter_complex", True))
+        self.assertEqual(worker.option_name("-/init_hw_device:x"), ("init_hw_device", True))
+
+    def test_other_tokens_are_no_options(self):
+        for token in ("", "-", "out.mkv", "init_hw_device", "/media/-i"):
+            self.assertEqual(worker.option_name(token), (None, False), token)
 
 
 class HardwareDriverTest(unittest.TestCase):
@@ -80,8 +96,31 @@ class HardwareDriverTest(unittest.TestCase):
             ("-init_hw_device", "vaapi=va:,dri\\ver=../x"),
             ("-init_hw_device", "vaapi=va:,'driver'=../x"),
             ("-init_hw_device", "vaapi=va:,driver="),
+            # ffmpeg finds the key whatever its case
+            ("-init_hw_device", "vaapi=va:/dev/dri/renderD128,DRIVER=../x"),
+            ("-init_hw_device", "vaapi=va:/dev/dri/renderD128,Driver=../x"),
+            # ... and the option under more than one spelling
+            ("-init_hw_device:0", "vaapi=va:/dev/dri/renderD128,driver=../x"),
+            ("-vaapi_device:x", "/dev/dri/renderD128,driver=../x"),
         ):
-            self.assertEqual(worker.unsafe_hw_driver(["ffmpeg", option, device, "-i", "a"]), device)
+            reason = worker.unsafe_hw_driver(["ffmpeg", option, device, "-i", "a"])
+            self.assertIsNotNone(reason, (option, device))
+
+    def test_device_read_from_a_file(self):
+        # What ffmpeg would read from the file cannot be checked: the file can change
+        for option in ("-/init_hw_device", "-/vaapi_device", "-/qsv_device", "-/init_hw_device:0"):
+            reason = worker.unsafe_hw_driver(["ffmpeg", option, "/tmp/device.txt", "-i", "a"])
+            self.assertIn("file", reason, option)
+        # Other options may come from a file
+        self.assertIsNone(worker.unsafe_hw_driver(["ffmpeg", "-/filter_complex", "graph.txt"]))
+
+    def test_plain_driver_names_in_any_spelling(self):
+        for option, device in (
+            ("-init_hw_device:0", "vaapi=va:,driver=iHD"),
+            ("-init_hw_device", "vaapi=va:,DRIVER=iHD"),
+            ("-vaapi_device", "/dev/dri/renderD128"),
+        ):
+            self.assertIsNone(worker.unsafe_hw_driver(["ffmpeg", option, device]), (option, device))
 
     def test_only_looks_at_device_options(self):
         tokens = ["ffmpeg", "-i", "/media/a,driver=../x.mkv", "-metadata", "title=x,driver=../y"]
@@ -126,11 +165,11 @@ class RejoinSplitInputPathsTest(unittest.TestCase):
 
     existing = {"/media/My Movie.mkv", "in.mkv", "/media/a b c.mkv"}
 
-    def rejoin(self, command):
-        def is_input(candidate):
-            return candidate.removeprefix("file:") in self.existing or "://" in candidate
+    def rejoin(self, command, existing=None):
+        def is_file(candidate):
+            return candidate.removeprefix("file:") in (existing or self.existing)
 
-        return worker.rejoin_split_input_paths(command.split(), is_input)
+        return worker.rejoin_split_input_paths(command.split(), is_file)
 
     def test_rejoins_a_split_path(self):
         self.assertEqual(
@@ -152,6 +191,32 @@ class RejoinSplitInputPathsTest(unittest.TestCase):
             self.rejoin("ffmpeg -i http://host/stream out.ts"),
             ["ffmpeg", "-i", "http://host/stream", "out.ts"],
         )
+
+    def test_takes_the_longest_run_that_is_a_file(self):
+        # "/media/a" and "/media/a b.mkv" both exist: the path was the longer one
+        both = {"/media/a", "/media/a b.mkv"}
+        self.assertEqual(
+            self.rejoin("ffmpeg -i /media/a b.mkv out.mp4", both),
+            ["ffmpeg", "-i", "/media/a b.mkv", "out.mp4"],
+        )
+        self.assertEqual(self.rejoin("ffmpeg -i /media/a out.mp4", both), ["ffmpeg", "-i", "/media/a", "out.mp4"])
+
+    def test_a_directory_is_not_the_input(self):
+        # "/media/Alien" next to "/media/Alien 3": the first word of a path in
+        # the second folder names an existing directory
+        with tempfile.TemporaryDirectory() as media:
+            os.mkdir(os.path.join(media, "Alien"))
+            os.mkdir(os.path.join(media, "Alien 3"))
+            movie = os.path.join(media, "Alien 3", "Alien 3.mkv")
+            open(movie, "w").close()
+            command = ["ffmpeg", "-i", *movie.split(" "), "-c", "copy", "out.mp4"]
+            self.assertEqual(
+                worker.rejoin_split_input_paths(command),
+                ["ffmpeg", "-i", movie, "-c", "copy", "out.mp4"],
+            )
+            # ... also with the output right behind it
+            command = ["ffmpeg", "-i", *movie.split(" "), "out.mp4"]
+            self.assertEqual(worker.rejoin_split_input_paths(command), ["ffmpeg", "-i", movie, "out.mp4"])
 
     def test_unknown_files_are_joined_up_to_the_next_flag(self):
         self.assertEqual(
@@ -186,6 +251,20 @@ class LoggableTest(unittest.TestCase):
         self.assertNotIn("\n", line)
         self.assertNotIn("\x1b", line)
         self.assertIn("\\x0a", line)
+
+    def test_a_command_that_is_refused_is_logged_the_same_way(self):
+        request = worker.ffmpeg_pb2.CommandRequest
+        url = "rtsp://admin:hunter2@cam/1"
+        for malformed in (
+            request(command=f"ffmpeg -i {url} 'a\x00b'", args=["ffmpeg", "-i", url, "a\x00b"]),
+            request(raw_args=[b"ffmpeg", b"-i", url.encode(), b"a\x00b"]),
+            request(command=f"ffmpeg -i {url} 'unbalanced\nnext line"),
+        ):
+            line = worker.loggable_request(malformed)
+            self.assertNotIn("hunter2", line)
+            self.assertNotIn("\n", line)
+            self.assertNotIn("\x00", line)
+            self.assertIn("rtsp://***@cam/1", line)
 
     def test_cuts_very_long_commands(self):
         line = worker.loggable(["ffmpeg", "-i", "a" * 200_000])
@@ -249,6 +328,22 @@ class SettingsTest(unittest.TestCase):
             self.assertNotIn("VALID_TOKEN", env)
             self.assertEqual(env["LIBVA_DRIVER_NAME"], "iHD")
             self.assertEqual(worker.child_environment("1")["CUDA_VISIBLE_DEVICES"], "1")
+
+
+class IdentityTest(unittest.TestCase):
+    @unittest.skipIf(os.geteuid() == 0, "root may open every device")
+    def test_names_the_gpu_devices_the_worker_may_not_open(self):
+        with tempfile.TemporaryDirectory() as dri:
+            for name, mode in (("renderD128", 0o000), ("renderD129", 0o600), ("card0", 0o000)):
+                path = os.path.join(dri, name)
+                open(path, "w").close()
+                os.chmod(path, mode)
+            self.assertEqual(worker.unusable_render_nodes(dri), [os.path.join(dri, "renderD128")])
+
+    def test_no_gpu_devices(self):
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertEqual(worker.unusable_render_nodes(empty), [])
+        self.assertEqual(worker.unusable_render_nodes("/no/such/directory"), [])
 
 
 class ListenHostTest(unittest.TestCase):
