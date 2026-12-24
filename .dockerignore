@@ -1,0 +1,9 @@
+# The worker image is built from a handful of files (docker/Dockerfile.server).
+# Everything else stays out of the build context: the git history, a local
+# virtual environment, the client's build output.
+*
+!requirements.txt
+!requirements-build.txt
+!src/proto/ffmpeg.proto
+!src/server/grpc-ffmpeg.py
+!src/server/healthcheck.mkv

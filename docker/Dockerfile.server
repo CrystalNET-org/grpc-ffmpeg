@@ -120,6 +120,12 @@ RUN chmod a+x /app/grpc-ffmpeg.py
 RUN cd /app && python3 -c "import grpc, aiohttp, prometheus_client, ffmpeg_pb2_grpc; from pymediainfo import MediaInfo; assert MediaInfo.can_parse()" && \
     ! command -v pip3
 
+# Not root, unless asked for: whoever may send commands to the worker can run
+# code as its user (see SECURITY.md). 1000 is a placeholder for Jellyfin's
+# user, which the worker should run as so that both can work with each other's
+# files: set it with --user, plus --group-add for the group of the GPU device.
+USER 1000:1000
+
 # Expose the port the service runs on
 EXPOSE 50051 8080
 

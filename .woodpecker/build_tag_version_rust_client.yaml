@@ -2,8 +2,6 @@ steps:
   - name: build_binaries
     image: harbor.crystalnet.org/dockerhub-proxy/library/rust:1.100
     environment:
-      # renovate: datasource=github-releases depName=protocolbuffers/protobuf extractVersion=^v(?<version>.*)$
-      PROTOC_VERSION: "36.2"
       CARGO_BUILD_JOBS: "8"
       # CI never reuses incremental data; writing it only adds file cache that
       # counts against the memory limit
@@ -17,7 +15,7 @@ steps:
       kubernetes:
         resources:
           requests:
-            # Disk written into the container itself (apt, protoc, rustup targets,
+            # Disk written into the container itself (apt, zig, rustup targets,
             # cargo registry; ~1.4 GB measured), not the workspace volume
             ephemeral-storage: 2Gi
             cpu: "8"
@@ -25,30 +23,36 @@ steps:
           limits:
             memory: 6Gi
     commands:
-      # Install build tools and protobuf compiler
-      - apt-get update && apt-get install -y curl unzip clang llvm python3-pip
-      - curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v$${PROTOC_VERSION}/protoc-$${PROTOC_VERSION}-linux-x86_64.zip
-      - unzip protoc-$${PROTOC_VERSION}-linux-x86_64.zip -d /usr/local
+      # Build tools. What takes part in building the released binaries is
+      # either a signed package of the distribution (protoc, clang) or pinned
+      # with the hashes of its files (zig and cargo-zigbuild, for Windows:
+      # requirements-zigbuild.txt)
+      - apt-get update && apt-get install -y protobuf-compiler clang llvm python3-pip
+      - pip3 install --break-system-packages --require-hashes --only-binary=:all: -r requirements-zigbuild.txt
 
       # Both binaries are fully static (musl); see src/client/rust/.cargo/config.toml
       - rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - cd src/client/rust
 
       # Build for amd64
-      - PATH="/usr/local/bin:$PATH" cargo build --locked --release --target=x86_64-unknown-linux-musl
+      - cargo build --locked --release --target=x86_64-unknown-linux-musl
       - mv target/x86_64-unknown-linux-musl/release/grpc-ffmpeg-client ../../grpc-ffmpeg-client-amd64
 
       # Build for arm64
-      - PATH="/usr/local/bin:$PATH" cargo build --locked --release --target=aarch64-unknown-linux-musl
+      - cargo build --locked --release --target=aarch64-unknown-linux-musl
       - mv target/aarch64-unknown-linux-musl/release/grpc-ffmpeg-client ../../grpc-ffmpeg-client-arm64
 
       # Build for Windows (amd64); zig provides the C compiler and linker
-      - pip3 install --break-system-packages ziglang cargo-zigbuild
       - rustup target add x86_64-pc-windows-gnu
-      - PATH="/usr/local/bin:$PATH" cargo zigbuild --locked --release --target=x86_64-pc-windows-gnu
+      - cargo zigbuild --locked --release --target=x86_64-pc-windows-gnu
       - mv target/x86_64-pc-windows-gnu/release/grpc-ffmpeg-client.exe ../../grpc-ffmpeg-client-windows-amd64.exe
 
-      - ls -l ../../grpc-ffmpeg-client-amd64 ../../grpc-ffmpeg-client-arm64 ../../grpc-ffmpeg-client-windows-amd64.exe
+      # Checksums, published with the binaries so that a download can be
+      # checked: sha256sum -c --ignore-missing SHA256SUMS
+      - cd ../..
+      - sha256sum grpc-ffmpeg-client-amd64 grpc-ffmpeg-client-arm64 grpc-ffmpeg-client-windows-amd64.exe > SHA256SUMS
+      - ls -l grpc-ffmpeg-client-amd64 grpc-ffmpeg-client-arm64 grpc-ffmpeg-client-windows-amd64.exe
+      - cat SHA256SUMS
 
   - name: publish_release
     image: harbor.crystalnet.org/dockerhub-proxy/woodpeckerci/plugin-release:1.0.0
@@ -64,9 +68,11 @@ steps:
         - 'src/grpc-ffmpeg-client-amd64'
         - 'src/grpc-ffmpeg-client-arm64'
         - 'src/grpc-ffmpeg-client-windows-amd64.exe'
+        - 'src/SHA256SUMS'
       api_key:
         from_secret: GITHUB_TOKEN
-      note: "Automated release by Woodpecker CI for $${WOODPECKER_TAG}" # Use a template variable
+      # One "$": Woodpecker fills the tag in before the plugin sees the text
+      note: "Automated release by Woodpecker CI for ${CI_COMMIT_TAG}"
       prerelease: false # Or true if it's a prerelease tag
       draft: false # Set to true to create a draft release
 

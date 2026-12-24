@@ -19,6 +19,8 @@ class UsesCudaTest(unittest.TestCase):
 
     def test_cuda_decoding_only(self):
         self.assertTrue(worker.uses_cuda("ffmpeg -hwaccel cuda -i a.mkv o.mp4".split()))
+        # An option can name the stream it is for
+        self.assertTrue(worker.uses_cuda("ffmpeg -hwaccel:v:0 cuda -i a.mkv o.mp4".split()))
 
     def test_other_commands(self):
         self.assertFalse(worker.uses_cuda("ffmpeg -version".split()))

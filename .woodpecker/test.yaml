@@ -10,8 +10,6 @@ steps:
   - name: client
     image: harbor.crystalnet.org/dockerhub-proxy/library/rust:1.100
     environment:
-      # renovate: datasource=github-releases depName=protocolbuffers/protobuf extractVersion=^v(?<version>.*)$
-      PROTOC_VERSION: "36.2"
       CARGO_BUILD_JOBS: "8"
       # CI never reuses incremental data; writing it only adds file cache that
       # counts against the memory limit
@@ -21,7 +19,7 @@ steps:
       kubernetes:
         resources:
           requests:
-            # Disk written into the container itself (apt, protoc, cargo registry),
+            # Disk written into the container itself (apt, cargo registry),
             # not the workspace volume
             ephemeral-storage: 1Gi
             cpu: "8"
@@ -29,22 +27,27 @@ steps:
           limits:
             memory: 6Gi
     commands:
-      - apt-get update && apt-get install -y unzip
-      - curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v$${PROTOC_VERSION}/protoc-$${PROTOC_VERSION}-linux-x86_64.zip
-      - unzip protoc-$${PROTOC_VERSION}-linux-x86_64.zip -d /usr/local
+      # protoc from the distribution: its packages are signed, while nothing
+      # checks a download from a release page
+      - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler
       - cd src/client/rust
-      - PATH="/usr/local/bin:$PATH" cargo test --locked
+      - cargo test --locked
 
   - name: worker
-    # The Python of the worker image (Debian trixie)
-    image: harbor.crystalnet.org/dockerhub-proxy/library/python:3.15-slim
+    # The base image of the worker (docker/Dockerfile.server), for its Python:
+    # how asyncio handles processes differs between Python versions, and a
+    # test of that must not pass here and fail in the image. Keep the two the
+    # same. (A python:<version> image gets moved to newer versions by Renovate.)
+    image: harbor.crystalnet.org/dockerhub-proxy/library/debian:trixie-slim
     backend_options:
       kubernetes:
         resources:
           requests:
             ephemeral-storage: 512Mi
     commands:
-      - pip install --no-cache-dir -r requirements.txt -r requirements-build.txt
+      - apt-get update && apt-get install -y --no-install-recommends python3 python3-venv
+      - python3 -m venv /tmp/venv
+      - /tmp/venv/bin/pip install --no-cache-dir -r requirements.txt -r requirements-build.txt
       - mkdir -p gen
-      - python -m grpc_tools.protoc -I src/proto --python_out=gen --grpc_python_out=gen src/proto/ffmpeg.proto
-      - PYTHONPATH=gen python -m unittest discover -v tests
+      - /tmp/venv/bin/python -m grpc_tools.protoc -I src/proto --python_out=gen --grpc_python_out=gen src/proto/ffmpeg.proto
+      - PYTHONPATH=gen /tmp/venv/bin/python -m unittest discover -v tests

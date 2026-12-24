@@ -10,7 +10,20 @@ service FFmpegService {
   // request; later messages carry stdin data. Half-closing the request
   // stream closes the process's stdin.
   rpc Execute (stream ExecuteRequest) returns (stream CommandResponse);
+  // Sends SIGINT or SIGTERM to the process of a running command, named by the
+  // `id` of its request. For a client that receives the signal itself: the
+  // process then finishes its output as a local one would, and the command's
+  // call ends with its exit code. Must reach the worker running the command,
+  // so clients send it on the connection of that call. Older workers answer
+  // UNIMPLEMENTED.
+  rpc Signal (SignalRequest) returns (SignalResponse);
 }
+
+// Workers send the response header "x-grpc-ffmpeg-features" as soon as they
+// accept a call, before the command waits for a slot or starts: a
+// comma-separated list of what they support beyond the first version of this
+// protocol. "started": the "started" message below is sent. "signal": the
+// Signal method exists.
 
 message ExecuteRequest {
   CommandRequest request = 1; // first message only
@@ -27,6 +40,26 @@ message CommandRequest {
   // of as UTF-8 text in `output`. Only for clients that route binary_output
   // by `stream`; older clients write all binary_output to stdout.
   bool raw_stderr = 3;
+  // The client's working directory. The process runs in it if it exists on
+  // the worker as well, so that relative paths mean the same on both sides;
+  // otherwise in the worker's own working directory.
+  bytes cwd = 4;
+  // The argv as raw bytes, set only when an argument is not valid UTF-8 (which
+  // `args` cannot carry: it then holds a lossy copy for older servers).
+  // Servers prefer it over `args`.
+  repeated bytes raw_args = 5;
+  // Random id of this run, chosen by the client. Names the run in Signal.
+  string id = 6;
+}
+
+message SignalRequest {
+  string id = 1;     // CommandRequest.id of the run
+  int32 signal = 2;  // 2 (SIGINT) or 15 (SIGTERM)
+}
+
+message SignalResponse {
+  // Whether the process was running here and got the signal.
+  bool delivered = 1;
 }
 
 message CommandResponse {

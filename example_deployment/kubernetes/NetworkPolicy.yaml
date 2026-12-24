@@ -1,0 +1,38 @@
+# Who may talk to the workers. The token is what protects them, and it is one
+# shared secret that travels in the clear unless TLS is on, so the gRPC port
+# should not be reachable from every pod of the cluster.
+#
+# Adjust the selectors to your cluster: the labels of your Jellyfin pods, and
+# where Prometheus runs (or remove that rule if you do not scrape the workers).
+# Needs a network plugin that enforces NetworkPolicies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ffmpeg-worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ffmpeg-worker
+  policyTypes:
+  - Ingress
+  ingress:
+  # Commands: only from Jellyfin
+  - from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: jellyfin
+    ports:
+    - port: grpc
+      protocol: TCP
+  # /metrics: from Prometheus. (The kubelet's probes of /health come from the
+  # node and are not subject to NetworkPolicies.)
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    ports:
+    - port: http
+      protocol: TCP
+  # Outgoing traffic is left open: ffmpeg fetches remote inputs itself (live
+  # TV, remote libraries). If yours are all local files, also restrict Egress
+  # here, so that a worker cannot be used to reach other services.

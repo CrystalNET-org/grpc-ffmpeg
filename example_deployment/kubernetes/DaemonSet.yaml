@@ -1,8 +1,9 @@
 # One worker per GPU node. Jellyfin reaches the workers through the
 # ffmpeg-workers Service (service.yaml).
 #
-# Needs a Secret with the token clients must send:
-#   kubectl create secret generic grpc-ffmpeg --from-literal=VALID_TOKEN=<token>
+# Needs a Secret with the token clients must send. Whoever has it can run
+# commands, and with them code, as the worker's user:
+#   kubectl create secret generic grpc-ffmpeg --from-literal=VALID_TOKEN="$(openssl rand -hex 32)"
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -30,6 +31,11 @@ spec:
     spec:
       # SHUTDOWN_GRACE_PERIOD (5s) for running commands + time to stop them
       terminationGracePeriodSeconds: 15
+
+      # The worker does not talk to the Kubernetes API, and ffmpeg can read any
+      # file in the container: no API token, no list of the namespace's Services
+      automountServiceAccountToken: false
+      enableServiceLinks: false
 
       # Run only on nodes with a GPU, e.g. with a node label:
       # nodeSelector:
@@ -76,6 +82,8 @@ spec:
           capabilities:
             drop:
             - ALL
+          # Only the volumes below can be written to
+          readOnlyRootFilesystem: true
           runAsGroup: 64710
           runAsNonRoot: true
           runAsUser: 64710
@@ -112,7 +120,9 @@ spec:
         # as in the Jellyfin container: the media library, Jellyfin's cache
         # (including transcodes) and Jellyfin's temp directory (image
         # extraction, trickplay). Mount the cache volume's "temp" directory at
-        # /tmp/jellyfin in the Jellyfin container as well.
+        # /tmp/jellyfin in the Jellyfin container as well. Where the storage
+        # allows it, mount what the worker can write "noexec" (mountOptions of
+        # the PersistentVolume): a file ffmpeg wrote then cannot be run or loaded.
         volumeMounts:
         - name: media
           mountPath: /media
