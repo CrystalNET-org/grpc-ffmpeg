@@ -1,6 +1,6 @@
 steps:
   - name: build_binaries
-    image: harbor.crystalnet.org/dockerhub-proxy/library/rust:1.100
+    image: harbor.crystalnet.org/dockerhub-proxy/library/rust:1.101
     environment:
       CARGO_BUILD_JOBS: "8"
       # CI never reuses incremental data; writing it only adds file cache that
